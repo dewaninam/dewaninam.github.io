@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air strings</title>
+<style>
+body{margin:0;background:#14202b;color:#f2efe6;font:16px system-ui,sans-serif;text-align:center}
+button{margin:12px;padding:12px 24px;font-size:18px;background:#ffd166;border:0;border-radius:8px}
+canvas{width:100%;height:75vh;object-fit:contain;display:block}
+#stage{background:#14202b;position:relative}
+#bar{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;align-items:center;padding:10px}
+#bar select,#bar button{margin:0;padding:6px 10px;font-size:15px;border-radius:6px}
+#stage:fullscreen canvas{height:100vh}
+#stage:fullscreen #bar{position:absolute;bottom:0;left:0;right:0;background:#14202bcc}
+#stage:fullscreen.clean #bar{display:none}
+</style>
+<button id="go">Start camera</button>
+<div id="msg">Pinch with one hand to hold the string. Flick a finger of the other hand across it.</div>
+<div id="stage">
+<canvas id="c"></canvas>
+<div id="bar">
+<label>Sound <select id="tone"><option value="guitar">Guitar</option><option value="harp">Soft harp</option><option value="metal">Bright steel</option><option value="synth">Synth</option></select></label>
+<label>Scale <select id="scale"><option value="0,2,4,7,9,12">Pentatonic</option><option value="0,2,4,5,7,9">Major</option><option value="0,2,3,5,7,8">Minor</option><option value="0,3,5,6,7,10">Blues</option></select></label>
+<label>Key <select id="key"></select></label>
+<label>Note <select id="note"><option value="-1">By hand height</option></select></label>
+<label>Volume <input id="vol" type="range" min="0" max="1" step="0.05" value="0.8"></label>
+<label>Sustain <input id="sus" type="range" min="0.5" max="4" step="0.1" value="1.5"></label>
+<label><input id="glow" type="checkbox" checked> Glow and sparks</label>
+<label><input id="bones" type="checkbox" checked> Hand lines</label>
+<button id="full">Full screen (F)</button>
+</div>
+</div>
+<video id="v" playsinline muted style="position:fixed;width:1px;height:1px;opacity:0"></video>
+<script type="module">
+import {HandLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const c = document.getElementById("c"), g = c.getContext("2d");
+const v = document.getElementById("v"), msg = document.getElementById("msg");
+const $ = id => document.getElementById(id);
+const NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+NAMES.forEach((n,i) => $("key").add(new Option(n,i)));
+let NOTES;
+function retune(){
+  const chosen = $("note").value;
+  NOTES = $("scale").value.split(",").map(x => {
+    const m = +x + +$("key").value;
+    return [NAMES[m % 12] + (4 + Math.floor(m/12)), 261.63 * 2 ** (m/12)];
+  });
+  $("note").length = 1;
+  NOTES.forEach((n,i) => $("note").add(new Option(n[0],i)));
+  $("note").value = chosen;
+}
+retune();
+$("scale").onchange = $("key").onchange = retune;
+function fullScreen(){
+  if (document.fullscreenElement) document.exitFullscreen();
+  else $("stage").requestFullscreen?.();
+}
+$("full").onclick = fullScreen;
+addEventListener("keydown", e => {
+  if (e.key === "f") fullScreen();
+  if (e.key === "h") $("stage").classList.toggle("clean");   // hide controls in full screen
+});
+const LINKS = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+let ac, model, prev = [], hit = 0, amp = 0, pos = 0.5, pin = null, seen = 0, last = null, sparks = [], frameTime = -1;
+const HUES = [0,35,55,130,200,285];
+const N = 60;
+
+// Karplus-Strong: a burst of noise that decays like a plucked string
+function pluck(freq, power){
+  const sr = ac.sampleRate, n = Math.round(sr / freq), tone = $("tone").value, sec = +$("sus").value;
+  const buf = ac.createBuffer(1, Math.round(sr*sec), sr), d = buf.getChannelData(0);
+  // how much the two older samples are mixed: decides how soft or bright it sounds
+  const mix = {guitar:0.5, harp:0.5, metal:0.85}[tone];
+  let prevNoise = 0;
+  for (let i = 0; i < d.length; i++){
+    if (tone === "synth") d[i] = 0.4 * Math.sign(Math.sin(2*Math.PI*freq*i/sr));
+    else if (i < n){
+      const r = Math.random()*2 - 1;
+      d[i] = tone === "harp" ? (r + prevNoise)/2 : r; prevNoise = r;
+    } else d[i] = 0.997 * (mix*d[i-n] + (1-mix)*d[i-n+1]);
+    d[i] *= i > d.length*0.8 && tone !== "synth" ? 0.9995 : 1;
+  }
+  const s = ac.createBufferSource(), gain = ac.createGain(), end = ac.currentTime + sec;
+  gain.gain.setValueAtTime(power * $("vol").value + 0.0001, ac.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.0001, end);
+  s.buffer = buf; s.connect(gain).connect(ac.destination); s.start();
+}
+
+const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+// one strand of the string, bent by "bend" pixels at its widest point
+function strand(a,b,bend,width,color,glow=0){
+  g.shadowColor = color; g.shadowBlur = $("glow").checked ? glow : 0;
+  const len = dist(a,b), nx = -(b.y-a.y)/len, ny = (b.x-a.x)/len;
+  g.strokeStyle = color; g.lineWidth = width; g.lineCap = "round"; g.beginPath();
+  for (let j = 0; j <= N; j++){
+    const x = j/N;
+    const w = bend * (Math.sin(Math.PI*x) + 0.35*Math.sin(2*Math.PI*pos)*Math.sin(2*Math.PI*x));
+    g.lineTo(a.x + (b.x-a.x)*x + nx*w, a.y + (b.y-a.y)*x + ny*w);
+  }
+  g.stroke(); g.shadowBlur = 0;
+}
+const side = (a,b,p) => (b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x);
+const crosses = (a,b,p,q) => side(a,b,p)*side(a,b,q) < 0 && side(p,q,a)*side(p,q,b) < 0;
+
+function frame(){
+  requestAnimationFrame(frame);
+  try { draw(); }
+  catch (err) { msg.textContent = "Frame error: " + err.message; console.error(err); }
+}
+function draw(){
+  if (v.paused) v.play().catch(() => {});
+  if (v.currentTime === frameTime) return;   // wait for a new picture
+  frameTime = v.currentTime;
+  g.globalCompositeOperation = "source-over"; g.shadowBlur = 0;
+  g.save(); g.translate(c.width,0); g.scale(-1,1); g.drawImage(v,0,0); g.restore();
+  const hands = model.detectForVideo(v, performance.now()).landmarks
+    .map(h => h.map(p => ({x:(1-p.x)*c.width, y:p.y*c.height})));
+
+  g.strokeStyle = "red"; g.fillStyle = "lime"; g.lineWidth = 2;
+  for (const h of $("bones").checked ? hands : []){
+    for (const l of LINKS){ g.beginPath(); l.forEach(i => g.lineTo(h[i].x,h[i].y)); g.stroke(); }
+    for (const p of h){ g.beginPath(); g.arc(p.x,p.y,4,0,7); g.fill(); }
+  }
+
+  const now = performance.now();
+  const pinched = (h,limit) => dist(h[4],h[8]) < limit * dist(h[0],h[9]);
+  // once held, stay with the same hand and allow a looser pinch, so it doesn't flicker
+  const holder = pin
+    ? hands.filter(h => pinched(h,0.5) && dist(h[8],pin) < c.width*0.25).sort((p,q) => dist(p[8],pin) - dist(q[8],pin))[0]
+    : hands.find(h => pinched(h,0.3));
+  if (holder){
+    const r = holder[8]; seen = now;
+    const k = pin ? Math.min(0.8, 0.2 + dist(r,pin)/60) : 1;   // steady when still, quick when moving
+    pin = pin ? {x: pin.x + (r.x-pin.x)*k, y: pin.y + (r.y-pin.y)*k, dir: pin.dir}
+              : {x: r.x, y: r.y, dir: r.x > c.width/2 ? -1 : 1};
+  } else if (!pin) pin = {x: c.width*0.75, y: c.height*0.5, dir: -1};
+
+  if (pin){
+    const a = pin, b = {x: a.x + a.dir*c.width*0.5, y: a.y + c.height*0.08};
+    const i = $("note").value >= 0 ? +$("note").value
+      : Math.min(5, Math.max(0, Math.floor((1 - a.y/c.height) * 6)));
+    const hue = HUES[i];
+    const tip = hands.filter(h => h !== holder && dist(h[8],a) > c.width*0.08).map(h => h[8])[0];
+    if (tip){
+      const now_side = Math.sign(side(a,b,tip));
+      const along = ((tip.x-a.x)*(b.x-a.x) + (tip.y-a.y)*(b.y-a.y)) / dist(a,b)**2;
+      // compare with the last time the finger was seen, even if a frame or two was lost
+      if (last && now - last.time < 250 && now_side !== last.side && along > 0 && along < 1
+          && dist(tip,last.tip) > 6 && now - hit > 100){
+        const power = Math.min(1, 0.35 + dist(tip,last.tip)/(c.width*0.12));
+        amp = c.height*0.06*power; hit = now; pos = Math.min(0.9, Math.max(0.1, along));
+        pluck(NOTES[i][1], power);
+        for (let n = 0; n < ($("glow").checked ? 30 : 0); n++)
+          sparks.push({x:tip.x, y:tip.y, vx:(Math.random()-0.5)*12, vy:(Math.random()-0.7)*12, life:1, hue});
+      }
+      last = {tip, side: now_side, time: now};
+    }
+
+    const t = (now - hit)/1000;
+    let bend = amp * Math.exp(-t*3);
+    if (bend < 0.5) bend = 0;
+    const flash = bend / (c.height*0.06);
+    strand(a,b,bend*Math.cos(t*95),14,"rgba(0,0,0,0.6)");
+    if (bend) for (let k = -5; k <= 5; k++) strand(a,b,bend*k/5,2,`hsla(${hue},100%,60%,0.2)`);
+    const swing = bend * Math.cos(t*95);
+    strand(a,b,swing,10,`hsla(${hue},100%,55%,0.5)`, 15 + 15*flash);
+    strand(a,b,swing,4,`hsl(${hue},100%,65%)`, 15);
+    strand(a,b,swing,1.5,"#fff");
+    for (const p of [a,b]){
+      g.fillStyle = "#fff"; g.shadowColor = `hsl(${hue},100%,60%)`; g.shadowBlur = $("glow").checked ? 25 : 0;
+      g.beginPath(); g.arc(p.x,p.y,7 + 4*flash,0,7); g.fill();
+    }
+    g.shadowBlur = 0; g.globalCompositeOperation = "source-over";
+    g.font = "bold 32px system-ui"; g.textAlign = "center";
+    g.fillText(NOTES[i][0], (a.x+b.x)/2, (a.y+b.y)/2 - c.height*0.08);
+  }
+  for (const p of sparks){
+    p.x += p.vx; p.y += p.vy; p.vy += 0.5; p.life -= 0.04;
+    g.fillStyle = `hsla(${p.hue},100%,70%,${Math.max(0,p.life)})`;
+    g.beginPath(); g.arc(p.x,p.y,3,0,7); g.fill();
+  }
+  sparks = sparks.filter(p => p.life > 0);
+}
+
+document.getElementById("go").onclick = async e => {
+  e.target.hidden = true;
+  try {
+    ac = new AudioContext();
+    msg.textContent = "Loading hand tracking…";
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    model = await HandLandmarker.createFromOptions(files, {
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate:"GPU"},
+      runningMode:"VIDEO", numHands:2
+    });
+    v.srcObject = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640}, height:{ideal:480}}});
+    await v.play();
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    msg.textContent = "Pinch to hold the string, flick across it with your other index finger. Higher hand, higher note.";
+    frame();
+  } catch (err) {
+    msg.textContent = "Could not start: " + err.message + ". Check internet and camera permission, then reload.";
+    e.target.hidden = false;
+  }
+};
+</script>
+<p style="padding:12px"><a href="index.html" style="color:#8ec5ff">← Back to portfolio</a></p>
+</html>
